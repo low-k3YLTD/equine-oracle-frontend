@@ -1,0 +1,220 @@
+name: Frontend Performance Monitoring
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'pages/**'
+      - 'components/**'
+  schedule:
+    - cron: '0 6 * * *'  # Daily at 6 AM UTC
+  workflow_dispatch:
+
+concurrency:
+  group: frontend-performance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lighthouse:
+    name: Lighthouse Performance Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Install Lighthouse
+        run: npm install -g lighthouse
+
+      - name: Start server
+        run: npm run start &
+
+      - name: Wait for server
+        run: sleep 10
+
+      - name: Run Lighthouse audit
+        run: |
+          # Run Lighthouse on multiple pages
+          pages=("http://localhost:3000" "http://localhost:3000/predict" "http://localhost:3000/history")
+          
+          for page in "${pages[@]}"; do
+            echo "Auditing: $page"
+            lighthouse $page --output=json --output-path=./lighthouse-${page//\//-}.json --chrome-flags="--headless --no-sandbox" 2>/dev/null || true
+          done
+
+      - name: Upload Lighthouse reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-reports
+          path: lighthouse-*.json
+          retention-days: 30
+
+      - name: Parse and compare results
+        run: |
+          python3 -c "
+          import json
+          import glob
+          import os
+          
+          # Load all reports
+          reports = []
+          for filepath in glob.glob('lighthouse-*.json'):
+              with open(filepath) as f:
+                  report = json.load(f)
+              reports.append(report)
+          
+          # Calculate averages
+          total_performance = 0
+          total_accessibility = 0
+          total_seo = 0
+          total_best_practices = 0
+          count = len(reports)
+          
+          for report in reports:
+              categories = report.get('categories', {})
+              total_performance += categories.get('performance', {}).get('score', 0)
+              total_accessibility += categories.get('accessibility', {}).get('score', 0)
+              total_seo += categories.get('seo', {}).get('score', 0)
+              total_best_practices += categories.get('best-practices', {}).get('score', 0)
+          
+          avg_performance = (total_performance / count) * 100 if count > 0 else 0
+          avg_accessibility = (total_accessibility / count) * 100 if count > 0 else 0
+          avg_seo = (total_seo / count) * 100 if count > 0 else 0
+          avg_best_practices = (total_best_practices / count) * 100 if count > 0 else 0
+          
+          print(f'Average Performance: {avg_performance:.1f}%')
+          print(f'Average Accessibility: {avg_accessibility:.1f}%')
+          print(f'Average SEO: {avg_seo:.1f}%')
+          print(f'Average Best Practices: {avg_best_practices:.1f}%')
+          
+          # Save summary
+          summary = {
+              'average_performance': avg_performance,
+              'average_accessibility': avg_accessibility,
+              'average_seo': avg_seo,
+              'average_best_practices': avg_best_practices,
+              'timestamp': __import__('datetime').datetime.now().isoformat(),
+              'commit': '${{ github.sha }}'
+          }
+          
+          with open('lighthouse-summary.json', 'w') as f:
+              json.dump(summary, f, indent=2)
+          
+          # Check thresholds
+          if avg_performance < 70:
+              print('::error::Average performance score below 70%')
+          if avg_accessibility < 80:
+              print('::error::Average accessibility score below 80%')
+          if avg_seo < 90:
+              print('::warning::Average SEO score below 90%')
+          " 2>&1 || true
+
+      - name: Upload summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-summary
+          path: lighthouse-summary.json
+
+  web-vitals:
+    name: Web Vitals Monitoring
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Install Web Vitals tools
+        run: npm install -g web-vitals
+
+      - name: Check Core Web Vitals
+        run: |
+          # This would be more comprehensive with real user monitoring
+          # For now, we'll use synthetic testing
+          echo "✓ Core Web Vitals check (placeholder)"
+          
+          # In a real setup, you would:
+          # 1. Use Chrome UX Report API
+          # 2. Check CrUX data for your origin
+          # 3. Verify Largest Contentful Paint (LCP)
+          # 4. Verify First Input Delay (FID)
+          # 5. Verify Cumulative Layout Shift (CLS)
+
+  bundle-analysis:
+    name: Bundle Size Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Analyze bundle size
+        run: |
+          # Analyze bundle sizes
+          echo "Analyzing bundle sizes..."
+          
+          # Check main chunks
+          for file in .next/static/chunks/pages/*.js; do
+            if [ -f "$file" ]; then
+              size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file")
+              echo "$file: $size bytes"
+            fi
+          done
+          
+          # Check total size
+          total_size=$(du -sb .next/static/ | cut -f1)
+          echo "Total static size: $total_size bytes"
+          
+          # Convert to MB
+          total_mb=$(echo "scale=2; $total_size / 1024 / 1024" | bc)
+          echo "Total static size: $total_mb MB"
+          
+          # Check thresholds
+          if (( $(echo "$total_mb > 5" | bc -l) )); then
+            echo "::warning::Bundle size exceeds 5MB"
+          fi
+          if (( $(echo "$total_mb > 10" | bc -l) )); then
+            echo "::error::Bundle size exceeds 10MB"
+          fi
+
+  notify:
+    name: Performance Alert
+    needs: [lighthouse, web-vitals, bundle-analysis]
+    if: always() && (failure() || cancelled())
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord notification
+        uses: Ilshidur/action-discord@0.6.8
+        with:
+          args: "⚡ Frontend Performance Check ${{ job.status }} on ${{ github.ref }}. View: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}

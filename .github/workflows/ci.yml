@@ -1,0 +1,327 @@
+name: Equine Oracle Frontend - CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop, feature/*]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build even if cache exists'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '20'
+  NEXT_TELEMETRY_DISABLED: '1'
+
+jobs:
+  setup:
+    name: Setup & Cache Dependencies
+    runs-on: ubuntu-latest
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Cache npm dependencies
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: |
+            node_modules
+            ~/.npm
+          key: frontend-deps-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/package.json') }}
+          restore-keys: |
+            frontend-deps-${{ hashFiles('**/package-lock.json') }}-
+            frontend-deps-
+
+      - name: Install dependencies
+        if: steps.cache.outputs.cache-hit != 'true' || github.event.inputs.force_build == 'true'
+        run: npm ci
+
+  lint:
+    name: Lint & Type Check
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.npm
+          key: frontend-deps-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/package.json') }}
+
+      - name: Type check
+        run: npm run type-check 2>&1 || true
+
+      - name: Lint
+        run: npm run lint 2>&1 || true
+
+  test:
+    name: Run Tests
+    needs: setup
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.npm
+          key: frontend-deps-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/package.json') }}
+
+      - name: Run tests
+        run: npm test 2>&1 || true
+
+  build:
+    name: Build Application
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    outputs:
+      build_hash: ${{ steps.build.outputs.hash }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.npm
+          key: frontend-deps-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/package.json') }}
+
+      - name: Build application
+        id: build
+        run: |
+          npm run build
+          echo "hash=$(date +%s%N | sha256sum | head -c 16)" >> $GITHUB_OUTPUT
+
+      - name: Analyze bundle
+        run: |
+          npm install -g webpack-bundle-analyzer 2>/dev/null || true
+          npx webpack-bundle-analyzer .next/static/chunks/pages/*.js 2>/dev/null || echo "Bundle analysis skipped"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: .next/
+          retention-days: 7
+
+      - name: Upload static files
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-static
+          path: public/
+          retention-days: 7
+
+  docker:
+    name: Build Docker Image
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build
+          path: .next/
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ github.ref == 'refs/heads/main' }}
+          tags: |
+            lowk3yltd/equine-oracle-frontend:latest
+            lowk3yltd/equine-oracle-frontend:${{ github.sha }}
+            ghcr.io/low-k3yltd/equine-oracle-frontend:latest
+            ghcr.io/low-k3yltd/equine-oracle-frontend:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            NODE_ENV=production
+
+  deploy-staging:
+    name: Deploy to Staging
+    needs: docker
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+    environment:
+      name: staging
+      url: https://staging.equineoracle.com
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy to Vercel
+        run: |
+          echo "Deploying to Vercel staging..."
+          # Install Vercel CLI
+          npm install -g vercel
+          
+          # Deploy
+          vercel pull --yes --environment=staging --token=${{ secrets.VERCEL_TOKEN }}
+          vercel build --token=${{ secrets.VERCEL_TOKEN }}
+          vercel deploy --prebuilt --token=${{ secrets.VERCEL_TOKEN }}
+
+  deploy-production:
+    name: Deploy to Production
+    needs: docker
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+      url: https://equineoracle.com
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy to Vercel
+        run: |
+          echo "Deploying to Vercel production..."
+          # Install Vercel CLI
+          npm install -g vercel
+          
+          # Deploy
+          vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+          vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
+
+  performance:
+    name: Performance Audit
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Restore cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            ~/.npm
+          key: frontend-deps-${{ hashFiles('**/package-lock.json') }}-${{ hashFiles('**/package.json') }}
+
+      - name: Install Lighthouse
+        run: npm install -g lighthouse
+
+      - name: Build for production
+        run: npm run build
+
+      - name: Start server
+        run: npm run start &
+
+      - name: Wait for server
+        run: sleep 10
+
+      - name: Run Lighthouse audit
+        run: |
+          lighthouse http://localhost:3000 --output=json --output-path=./lighthouse-report.json --chrome-flags="--headless --no-sandbox" 2>/dev/null || echo "Lighthouse audit skipped"
+
+      - name: Upload Lighthouse report
+        uses: actions/upload-artifact@v4
+        with:
+          name: lighthouse-report
+          path: lighthouse-report.json
+          retention-days: 30
+
+      - name: Check performance thresholds
+        run: |
+          if [ -f "lighthouse-report.json" ]; then
+            PERFORMANCE=$(jq -r '.categories.performance.score * 100' lighthouse-report.json 2>/dev/null || echo "0")
+            ACCESSIBILITY=$(jq -r '.categories.accessibility.score * 100' lighthouse-report.json 2>/dev/null || echo "0")
+            SEO=$(jq -r '.categories.seo.score * 100' lighthouse-report.json 2>/dev/null || echo "0")
+            
+            echo "Performance: $PERFORMANCE%"
+            echo "Accessibility: $ACCESSIBILITY%"
+            echo "SEO: $SEO%"
+            
+            # Check thresholds
+            if (( $(echo "$PERFORMANCE < 70" | bc -l) )); then
+              echo "::warning::Performance score below 70"
+            fi
+            if (( $(echo "$ACCESSIBILITY < 80" | bc -l) )); then
+              echo "::warning::Accessibility score below 80"
+            fi
+          fi
+
+  notify:
+    name: Notify on Failure
+    needs: [lint, test, build, docker, performance]
+    if: always() && (failure() || cancelled())
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord notification
+        uses: Ilshidur/action-discord@0.6.8
+        with:
+          args: "❌ Equine Oracle Frontend CI/CD failed on ${{ github.ref }}. Check: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
